@@ -1,0 +1,852 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Gorilla Hunt 3.0</title>
+<meta name="claude:search" content="Gorilla Hunt is a WebXR virtual reality game for headsets like Meta Quest. You move gorilla tag style by pushing your hands against floors, walls and crates, collect five glowing orbs, and avoid monsters that chase you when they see you. A lobby with a mirror lets you set a name and color for your monkey avatar, and a mod menu inside the game tweaks jump power, speed, gravity and monster behavior. Dark arena with simple shapes. Similar to Gorilla Tag with a monster hunt twist.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<style>
+:root{--bg:#0d1210;--fg:#e8efe6;--acc:#9bd86a;color-scheme:dark;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font-family:Georgia,'Times New Roman',serif}
+canvas{display:block}
+#ui{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;gap:10px;padding:24px 24px 48px;text-align:center;background:linear-gradient(transparent 40%,rgba(13,18,16,.85))}
+h1{margin:0;font-size:2.4rem;font-weight:700;letter-spacing:.02em}
+p{margin:0;max-width:34rem;line-height:1.5}
+button{font:inherit;font-size:1.2rem;padding:.7rem 2rem;border:0;border-radius:6px;background:var(--acc);color:#0d1210;cursor:pointer}
+button:focus-visible{outline:3px solid var(--fg);outline-offset:3px}
+#note{font-size:.9rem;opacity:.8}
+#net{display:flex;flex-wrap:wrap;justify-content:center;align-items:center;gap:7px;max-width:95vw}
+#net input{font:inherit;font-size:1rem;padding:.65rem .8rem;width:170px;border:1px solid #71856b;border-radius:6px;background:#101912;color:#fff}
+#net button{font-size:.95rem;padding:.65rem .9rem}
+#netnote{font-size:.8rem;opacity:.8;flex-basis:100%}
+</style>
+</head>
+<body>
+<div id="ui">
+  <h1>Gorilla Hunt 3.0</h1>
+  <p>Vote for Forest, Ruins or Ice in the lobby, then choose SURVIVAL or BE THE MONSTER. In Survival, collect five orbs while monsters hunt you and the AI survivors. In Be the Monster, grab the AI players' glowing armour pieces with your hands to score trophies. Push your hands against surfaces to move. The hand menu includes Fly mode.</p>
+  <div id="net">
+    <input id="room" maxlength="6" placeholder="ROOM CODE (e.g. 4821)" aria-label="Room code">
+    <button id="host">Create room</button>
+    <button id="join">Join room</button>
+    <span id="netnote">Optional online multiplayer</span>
+  </div>
+  <button id="go">Enter VR</button>
+  <p id="note"></p>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+const T=THREE;
+const renderer=new T.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));renderer.setSize(innerWidth,innerHeight);renderer.xr.enabled=true;renderer.shadowMap.enabled=true;renderer.shadowMap.type=T.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+const scene=new T.Scene();scene.background=new T.Color(0x0d1210);scene.fog=new T.Fog(0x0d1210,8,40);
+const camera=new T.PerspectiveCamera(70,innerWidth/innerHeight,.05,100);
+const rig=new T.Group();rig.add(camera);scene.add(rig);
+scene.add(new T.HemisphereLight(0x9fb8a0,0x1a2018,1));
+const sun=new T.DirectionalLight(0xffe6c0,.8);sun.position.set(8,20,6);sun.castShadow=true;sun.shadow.mapSize.set(1024,1024);
+Object.assign(sun.shadow.camera,{left:-26,right:26,top:26,bottom:-26,near:1,far:60});scene.add(sun);
+addEventListener('resize',()=>{camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight)});
+
+// ---- Map ----
+function noiseTex(base,n,len,vert){
+  const c=document.createElement('canvas');c.width=c.height=256;const g=c.getContext('2d');
+  g.fillStyle=base;g.fillRect(0,0,256,256);
+  for(let i=0;i<n;i++){
+    const l=60+Math.random()*195|0,x=Math.random()*256,y=Math.random()*256,a=vert?-1.57+(Math.random()-.5)*.8:Math.random()*6.28;
+    g.strokeStyle='rgba('+l+','+l+','+l+',.4)';g.beginPath();g.moveTo(x,y);g.lineTo(x+Math.cos(a)*len,y+Math.sin(a)*len);g.stroke();
+  }
+  const t=new T.CanvasTexture(c);t.wrapS=t.wrapT=T.RepeatWrapping;return t;
+}
+const rock=noiseTex('#aaa',5200,7,false),grass=noiseTex('#999',9000,13,true),fur=noiseTex('#bbb',14000,11,true);
+[rock,grass,fur].forEach(t=>{t.anisotropy=8;t.colorSpace=T.SRGBColorSpace||t.colorSpace});
+const boxes=[],solids=[];
+function addBox(x,y,z,w,h,d,col,mon=true){
+  const mp=(mon?rock:grass).clone();mp.needsUpdate=true;
+  if(h<=2)mp.repeat.set(w/2.5,d/2.5);else mp.repeat.set(Math.max(w,d)/2.5,h/2.5);
+  const m=new T.Mesh(new T.BoxGeometry(w,h,d),new T.MeshStandardMaterial({color:col,map:mp,bumpMap:mp,bumpScale:.8,roughness:.95}));
+  m.castShadow=m.receiveShadow=true;
+  m.position.set(x,y+h/2,z);scene.add(m);solids.push(m);
+  boxes.push({min:new T.Vector3(x-w/2,y,z-d/2),max:new T.Vector3(x+w/2,y+h,z+d/2),mon});
+}
+addBox(0,-2,0,44,2,44,0x2c3a2a,false);
+[[0,-21.5,44,3],[0,21.5,44,3],[-21.5,0,3,44],[21.5,0,3,44]].forEach(([x,z,w,d])=>addBox(x,0,z,w,8,d,0x3a4238));
+[[-8,-6],[8,-6],[-8,6],[8,6]].forEach(([x,z])=>addBox(x,0,z,2,6,2,0x55604f));
+addBox(0,0,0,3,4,3,0x4a5a64);
+addBox(0,0,-12,6,1,2,0x6a5a44);
+addBox(15,0,-14,3,.8,3,0x6a5a44);
+addBox(13,0,10,4,2,4,0x5a4a64);
+for(let i=0;i<4;i++)addBox(-17,0,8+i*3,3,1+i,3,0x6a5a44);
+const orbPos=[[-17,4.7,17],[0,4.7,0],[-8,6.7,-6],[13,2.7,10],[15,1.7,-14]];
+const orbs=orbPos.map(p=>{
+  const m=new T.Mesh(new T.IcosahedronGeometry(.18,1),new T.MeshBasicMaterial({color:0x9bd86a}));
+  m.position.set(...p);m.userData.y=p[1];scene.add(m);return m;
+});
+
+// ---- Hands ----
+const grips=[0,1].map(i=>{
+  const g=renderer.xr.getControllerGrip(i);
+  g.add(new T.Mesh(new T.SphereGeometry(.07,16,12),new T.MeshStandardMaterial({color:i?0x6ad8c8:0xd8a86a})));
+  rig.add(g);return g;
+});
+
+// ---- Collision helpers ----
+function inside(p,b,r){return p.x>b.min.x-r&&p.x<b.max.x+r&&p.y>b.min.y-r&&p.y<b.max.y+r&&p.z>b.min.z-r&&p.z<b.max.z+r}
+function pushOut(p,r){
+  for(const b of boxes){
+    if(!inside(p,b,r))continue;
+    const c=[b.max.x+r-p.x,p.x-b.min.x+r,b.max.y+r-p.y,p.y-b.min.y+r,b.max.z+r-p.z,p.z-b.min.z+r];
+    let k=0;for(let i=1;i<6;i++)if(c[i]<c[k])k=i;
+    const v=new T.Vector3(),s=k%2?-1:1;
+    if(k<2)v.x=s*c[k];else if(k<4)v.y=s*c[k];else v.z=s*c[k];
+    return v;
+  }
+  return null;
+}
+
+// ---- Player (gorilla tag movement) ----
+const DEF={jump:1.15,maxV:9,grav:9.8,mspeed:1,sight:20,monsters:true,fly:false};
+const S={...DEF};
+const START=new T.Vector3(0,.5,16);
+const vel=new T.Vector3(),prev=[new T.Vector3(),new T.Vector3()],had=[false,false],hist=[];
+function playerUpdate(dt){
+  let touching=0;const sum=new T.Vector3();
+  // Hand locomotion: use contact only while a hand is pressing INTO a surface.
+  // This avoids continuously pulling the player into/along random geometry.
+  grips.forEach((g,i)=>{
+    if(!g.visible){had[i]=false;return}
+    const loc=g.position,w=loc.clone().add(rig.position);
+    if(had[i]){
+      const delta=loc.clone().sub(prev[i]);
+      for(const b of boxes){
+        if(!inside(w,b,.10))continue;
+        const closest=new T.Vector3(
+          Math.max(b.min.x,Math.min(w.x,b.max.x)),
+          Math.max(b.min.y,Math.min(w.y,b.max.y)),
+          Math.max(b.min.z,Math.min(w.z,b.max.z))
+        );
+        let normal=w.clone().sub(closest);
+        if(normal.lengthSq()<1e-6){
+          const ds=[
+            [Math.abs(w.x-b.min.x),new T.Vector3(-1,0,0)],
+            [Math.abs(b.max.x-w.x),new T.Vector3(1,0,0)],
+            [Math.abs(w.y-b.min.y),new T.Vector3(0,-1,0)],
+            [Math.abs(b.max.y-w.y),new T.Vector3(0,1,0)],
+            [Math.abs(w.z-b.min.z),new T.Vector3(0,0,-1)],
+            [Math.abs(b.max.z-w.z),new T.Vector3(0,0,1)]
+          ].sort((a,b)=>a[0]-b[0]);
+          normal.copy(ds[0][1]);
+        } else normal.normalize();
+        if(delta.dot(normal)<-.001){
+          sum.addScaledVector(delta,-1);
+          touching++;
+        }
+        break;
+      }
+    }
+    prev[i].copy(loc);had[i]=true;
+  });
+  if(S.fly){
+    hist.length=0;vel.set(0,0,0);
+    const session=renderer.xr.getSession();
+    if(session){
+      for(const src of session.inputSources){
+        const gp=src.gamepad;if(!gp)continue;
+        const ax=gp.axes||[];
+        if(src.handedness==='left'&&ax.length>=2){
+          const forward=new T.Vector3(0,0,-1).applyQuaternion(camera.quaternion);forward.y=0;forward.normalize();
+          const right=new T.Vector3(1,0,0).applyQuaternion(camera.quaternion);right.y=0;right.normalize();
+          rig.position.addScaledVector(forward,-(ax[1]||0)*dt*7);
+          rig.position.addScaledVector(right,(ax[0]||0)*dt*7);
+        }
+        if(src.handedness==='right'&&ax.length>=4)
+          rig.position.y+=(-(ax[3]||0))*dt*5;
+      }
+    }
+  }else if(touching){
+    sum.divideScalar(touching);rig.position.add(sum);
+    hist.push(sum.clone().divideScalar(dt));if(hist.length>6)hist.shift();
+    vel.set(0,0,0);
+  }else{
+    if(hist.length){
+      const a=new T.Vector3();hist.forEach(v=>a.add(v));a.multiplyScalar(S.jump/hist.length);
+      if(a.length()>S.maxV)a.setLength(S.maxV);vel.copy(a);hist.length=0;
+    }
+    vel.y-=S.grav*dt;vel.multiplyScalar(1-.15*dt);rig.position.addScaledVector(vel,dt);
+  }
+  // Body collision is disabled in fly mode; normal collision remains active otherwise.
+  if(!S.fly)[[0,.2]].forEach(([oy,r])=>{
+    for(let n=0;n<2;n++){
+      const p=camera.position.clone().add(rig.position);p.y+=oy;
+      const v=pushOut(p,r);if(!v)break;
+      rig.position.add(v);
+      ['x','y','z'].forEach(a=>{if(v[a]&&Math.sign(v[a])!==Math.sign(vel[a]))vel[a]=0});
+    }
+  });
+  if(rig.position.y<-10)rig.position.copy(mode==='lobby'?LOBBY:START);
+}
+
+// ---- Monsters ----
+const homes=[[-12,-12],[12,-12],[-12,2],[14,4]];
+const ray=new T.Raycaster();
+function randPoint(){
+  const p=new T.Vector3();
+  for(let i=0;i<12;i++){
+    p.set((Math.random()-.5)*36,0,(Math.random()-.5)*36);
+    if(!boxes.some(b=>b.mon&&b.max.y>.3&&p.x>b.min.x-1&&p.x<b.max.x+1&&p.z>b.min.z-1&&p.z<b.max.z+1))break;
+  }
+  return p;
+}
+const mons=homes.map(([x,z])=>{
+  const g=new T.Group(),mat=new T.MeshStandardMaterial({color:0x2a1830,roughness:.8});
+  const body=new T.Mesh(new T.CylinderGeometry(.4,.55,1.5,10),mat);body.position.y=.95;
+  const head=new T.Mesh(new T.SphereGeometry(.4,12,10),mat);head.position.y=1.9;
+  const eyeMat=new T.MeshBasicMaterial({color:0xffcc33});
+  [-.16,.16].forEach(ex=>{const e=new T.Mesh(new T.SphereGeometry(.08,8,8),eyeMat);e.position.set(ex,1.98,.33);g.add(e)});
+  [-.6,.6].forEach(ax=>{const a=new T.Mesh(new T.BoxGeometry(.15,1.5,.15),mat);a.position.set(ax,1,0);a.rotation.z=ax>0?-.15:.15;g.add(a)});
+  g.add(body,head);scene.add(g);
+  return {g,eyeMat,home:[x,z],state:'patrol',target:randPoint(),last:new T.Vector3(),lost:0,see:0,sees:false,t:0};
+});
+function resetMonsters(){mons.forEach(m=>{m.g.position.set(m.home[0],0,m.home[1]);m.state='patrol';m.sees=false;m.target=randPoint()})}
+function canSee(m,head){
+  const eye=new T.Vector3(m.g.position.x,1.9,m.g.position.z),dir=head.clone().sub(eye),d=dir.length();
+  if(d>S.sight)return false;
+  dir.divideScalar(d);
+  if(d>3){
+    const h=Math.hypot(dir.x,dir.z)||1,dot=(dir.x*Math.sin(m.g.rotation.y)+dir.z*Math.cos(m.g.rotation.y))/h;
+    if(dot<(m.state==='chase'?-.3:.35))return false;
+  }
+  ray.set(eye,dir);ray.far=d-.1;
+  return ray.intersectObjects(solids).length===0;
+}
+function monUpdate(m,dt,active,head,time){
+  const pos=m.g.position;
+  m.see-=dt;m.t-=dt;
+  if(m.see<=0){m.see=.15;m.sees=active&&canSee(m,head)}
+  let aiTarget=null,aiDistance=Infinity;
+  if(gameMode==='survival'){
+    for(const ai of aiPlayers){
+      if(!ai.root.visible||ai.down>0)continue;
+      const d=Math.hypot(ai.root.position.x-pos.x,ai.root.position.z-pos.z);
+      if(d<aiDistance){aiDistance=d;aiTarget=ai.root.position}
+    }
+  }
+  if(m.sees){m.state='chase';m.last.copy(head);m.lost=5}
+  else if(aiTarget&&aiDistance<12){m.state='huntAI';m.aiTarget=aiTarget}
+  else if(m.state==='chase'||m.state==='huntAI')m.state='search';
+  let tgt,sp;
+  if(m.state==='chase'){tgt=head;sp=3.6}
+  else if(m.state==='huntAI'){tgt=m.aiTarget;sp=3.0}
+  else if(m.state==='search'){
+    tgt=m.last;sp=2.4;m.lost-=dt;
+    if(m.lost<=0||Math.hypot(tgt.x-pos.x,tgt.z-pos.z)<1){m.state='patrol';m.target=randPoint()}
+  }else{
+    tgt=m.target;sp=1.5;
+    if(m.t<=0||Math.hypot(tgt.x-pos.x,tgt.z-pos.z)<1.2){m.target=randPoint();m.t=6+Math.random()*4}
+  }
+  sp*=S.mspeed;
+  const dx=tgt.x-pos.x,dz=tgt.z-pos.z,d=Math.hypot(dx,dz);
+  if(d>.05){
+    const st=Math.min(sp*dt,d);pos.x+=dx/d*st;pos.z+=dz/d*st;
+    let da=Math.atan2(dx,dz)-m.g.rotation.y;da=Math.atan2(Math.sin(da),Math.cos(da));
+    m.g.rotation.y+=da*Math.min(1,dt*8);
+  }
+  for(const b of boxes){
+    if(!b.mon||b.max.y<.3)continue;
+    const r=.5;
+    if(pos.x>b.min.x-r&&pos.x<b.max.x+r&&pos.z>b.min.z-r&&pos.z<b.max.z+r){
+      const c=[b.max.x+r-pos.x,pos.x-b.min.x+r,b.max.z+r-pos.z,pos.z-b.min.z+r];
+      let k=0;for(let i=1;i<4;i++)if(c[i]<c[k])k=i;
+      const s=k%2?-1:1;if(k<2)pos.x+=s*c[k];else pos.z+=s*c[k];
+    }
+  }
+  pos.x=Math.max(-19.5,Math.min(19.5,pos.x));pos.z=Math.max(-19.5,Math.min(19.5,pos.z));
+  m.eyeMat.color.setHex((m.state==='chase'||m.state==='huntAI')?0xff2a2a:m.state==='search'?0xff8a2a:0xffcc33);
+  m.g.position.y=m.state==='chase'?Math.abs(Math.sin(time/90))*.08:0;
+}
+
+
+// ---- Lightweight room-code multiplayer (PeerJS WebRTC data channels) ----
+let peer=null,netHost=false,netRoom='',netTick=0;
+const peers=new Map(),remotePlayers=new Map();
+const netnote=document.getElementById('netnote');
+function makeRemoteAvatar(id,name){
+  const root=new T.Group();
+  const mat=new T.MeshStandardMaterial({color:0x79b9e8,roughness:.9});
+  const torso=new T.Mesh(new T.CylinderGeometry(.22,.27,.55,12),mat);torso.position.y=-.45;root.add(torso);
+  const torsoCap=new T.Mesh(new T.SphereGeometry(.22,12,10),mat);torsoCap.position.y=-.17;root.add(torsoCap);
+  const head=new T.Mesh(new T.SphereGeometry(.2,16,12),mat);head.position.y=.12;root.add(head);
+  const arms=[0,1].map(()=>{const a=new T.Mesh(new T.CylinderGeometry(.065,.05,1,10),mat);root.add(a);return a});
+  const hands=[0,1].map(()=>{const h=new T.Mesh(new T.SphereGeometry(.075,10,8),mat);root.add(h);return h});
+  const labelCanvas=document.createElement('canvas');labelCanvas.width=256;labelCanvas.height=64;
+  const ctx=labelCanvas.getContext('2d');ctx.fillStyle='rgba(5,10,8,.75)';ctx.fillRect(0,0,256,64);
+  ctx.fillStyle='#fff';ctx.font='26px sans-serif';ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText(name||'PLAYER',128,32);
+  const label=new T.Sprite(new T.SpriteMaterial({map:new T.CanvasTexture(labelCanvas),depthTest:false}));
+  label.scale.set(.9,.22,1);label.position.y=.48;root.add(label);
+  scene.add(root);return {root,arms,hands,mat};
+}
+function applyRemoteState(id,data){
+  if(!data||data.type!=='state')return;
+  let p=remotePlayers.get(id);
+  if(!p){p=makeRemoteAvatar(id,data.name);remotePlayers.set(id,p)}
+  const v=data.pos||[0,0,0];p.root.position.set(v[0],v[1],v[2]);
+  p.root.rotation.y=Number(data.rot)||0;
+  if(Array.isArray(data.hands))data.hands.forEach((h,i)=>{
+    if(!h||i>1)return;
+    const hp=new T.Vector3(h[0],h[1],h[2]).sub(p.root.position);
+    p.hands[i].position.copy(hp);
+    const shoulder=new T.Vector3(i===0?-.22:.22,-.28,0);
+    const d=hp.clone().sub(shoulder),len=Math.max(.1,d.length());
+    p.arms[i].position.copy(shoulder).addScaledVector(d,.5);
+    p.arms[i].quaternion.setFromUnitVectors(new T.Vector3(0,1,0),d.normalize());
+    p.arms[i].scale.set(1,len,1);
+  });
+  if(data.map&&mapNames.includes(data.map)&&data.map!==selectedMap){selectedMap=data.map;applyMapTheme();drawLobby()}
+}
+function sendNet(data){for(const c of peers.values())if(c.open){try{c.send(data)}catch(e){}}}
+function wireConnection(c){
+  peers.set(c.peer,c);
+  c.on('data',d=>applyRemoteState(c.peer,d));
+  c.on('close',()=>{peers.delete(c.peer);const p=remotePlayers.get(c.peer);if(p){scene.remove(p.root);remotePlayers.delete(c.peer)}netnote.textContent='Player disconnected • '+peers.size+' connected'});
+  c.on('error',e=>{netnote.textContent='Connection issue: '+e.type});
+  netnote.textContent='Connected players: '+peers.size;
+}
+function makePeer(id){
+  if(!window.Peer){netnote.textContent='Multiplayer library did not load. Check internet and refresh.';return null}
+  return new Peer(id,{host:'0.peerjs.com',port:443,path:'/',secure:true,debug:1});
+}
+document.getElementById('host').onclick=()=>{
+  const code=(document.getElementById('room').value.trim()||String(Math.floor(1000+Math.random()*9000))).toUpperCase();
+  document.getElementById('room').value=code;netRoom=code;netHost=true;
+  if(peer)peer.destroy();peer=makePeer('gorillahunt-'+code);
+  if(!peer)return;
+  peer.on('open',()=>{netnote.textContent='Room '+code+' created • share this code with friends'});
+  peer.on('connection',wireConnection);
+  peer.on('error',e=>{netnote.textContent=e.type==='unavailable-id'?'That room code is already in use. Try another.':'Room error: '+e.type});
+};
+document.getElementById('join').onclick=()=>{
+  const code=document.getElementById('room').value.trim().toUpperCase();
+  if(!code){netnote.textContent='Enter the host room code first.';return}
+  netRoom=code;netHost=false;if(peer)peer.destroy();peer=makePeer();
+  if(!peer)return;
+  peer.on('open',()=>{const c=peer.connect('gorillahunt-'+code,{reliable:true});c.on('open',()=>{wireConnection(c);netnote.textContent='Joined room '+code});c.on('error',e=>netnote.textContent='Could not join: '+e.type)});
+  peer.on('error',e=>netnote.textContent='Multiplayer error: '+e.type);
+};
+function networkUpdate(dt){
+  if(!peers.size||!renderer.xr.isPresenting||mode!=='play')return;
+  netTick-=dt;if(netTick>0)return;netTick=.07;
+  const h=camera.position.clone().add(rig.position);
+  const hands=grips.map(g=>{const p=g.position.clone().add(rig.position);return [p.x,p.y,p.z]});
+  sendNet({type:'state',name:P.name||'PLAYER',pos:[rig.position.x,rig.position.y,rig.position.z],rot:rig.rotation.y,hands,map:selectedMap,mode:gameMode});
+}
+
+// ---- HUD ----
+const hc=document.createElement('canvas');hc.width=512;hc.height=96;
+const hx=hc.getContext('2d'),ht=new T.CanvasTexture(hc);
+const hud=new T.Mesh(new T.PlaneGeometry(.5,.094),new T.MeshBasicMaterial({map:ht,transparent:true,depthTest:false}));
+hud.position.set(0,-.3,-.8);hud.renderOrder=10;camera.add(hud);
+let hudText='';
+function drawHud(s){
+  if(s===hudText)return;hudText=s;
+  hx.clearRect(0,0,512,96);
+  const caught=String(s).includes('CAUGHT')||String(s).includes('RESPAWNING');
+  hx.fillStyle=caught?'rgba(75,8,12,.88)':'rgba(8,12,9,.75)';hx.fillRect(0,0,512,96);
+  hx.strokeStyle=caught?'#ff5360':'#9bd86a';hx.lineWidth=5;hx.strokeRect(3,3,506,90);
+  hx.fillStyle='#e8efe6';hx.font='34px Georgia,serif';hx.textAlign='center';hx.textBaseline='middle';hx.fillText(s,256,48);
+  ht.needsUpdate=true;
+}
+
+// ---- Game state and loop ----
+let got=0,msg='',msgT=0,winT=0,last=0,gameMode='survival',playerKills=0,deathT=0,attackCooldown=0;
+function resetGame(){
+  S.fly=false;got=0;playerKills=0;deathT=0;attackCooldown=0;orbs.forEach(o=>o.visible=true);resetMonsters();
+  aiPlayers.forEach(ai=>{ai.down=0;ai.root.visible=true;ai.root.position.copy(ai.spawn);ai.armour.forEach((a,i)=>{if(!a.parent)ai.root.add(a);a.visible=true});ai.armourLeft=ai.armour.length});
+  rig.position.copy(START);vel.set(0,0,0);hist.length=0;had[0]=had[1]=false;msg='';msgT=0;winT=0;
+}
+resetMonsters();
+renderer.setAnimationLoop(t=>{
+  const dt=Math.min(.05,(t-last)/1000||.016);last=t;
+  const inVR=renderer.xr.isPresenting,active=inVR&&mode==='play',head=new T.Vector3();
+  orbs.forEach(o=>{o.position.y=o.userData.y+Math.sin(t/400)*.08;o.rotation.y=t/500});
+  modePortals.forEach((p,i)=>{p.ring.rotation.z=Math.sin(t/700+i)*.08;p.ring.material.emissiveIntensity=.45+Math.sin(t/350+i)*.25});
+  if(inVR){
+    if(!winT&&!menuOpen)playerUpdate(dt);
+    head.copy(camera.position).add(rig.position);
+  }else{
+    rig.position.set(0,0,0);
+    camera.position.set(Math.cos(t/6000)*26,14,Math.sin(t/6000)*26);camera.lookAt(0,0,0);
+  }
+  mons.forEach(m=>{m.g.visible=S.monsters&&gameMode==='survival';monUpdate(m,winT||!S.monsters||gameMode!=='survival'||menuOpen?0:dt,active&&!winT&&S.monsters&&gameMode==='survival'&&!menuOpen,head,t)});
+  updateAIPlayers(inVR&&mode==='play'?dt:0,t);
+  if(active&&!winT&&deathT<=0){
+    attackCooldown=Math.max(0,attackCooldown-dt);
+    if(gameMode==='monster'){
+      let grabbed=false;
+      for(const ai of aiPlayers){
+        if(!ai.root.visible||ai.down>0)continue;
+        for(const piece of ai.armour){
+          if(!piece.parent||!piece.visible)continue;
+          const pieceWorld=ai.root.localToWorld(piece.position.clone());
+          const hand=grips.find(g=>g.visible&&g.position.clone().add(rig.position).distanceTo(pieceWorld)<.58);
+          if(hand&&attackCooldown<=0){
+            ai.root.remove(piece);piece.visible=false;ai.armourLeft--;playerKills++;attackCooldown=.65;grabbed=true;
+            msg='ARMOUR SNATCHED!  TROPHIES: '+playerKills;msgT=1.7;
+            if(ai.armourLeft<=0){ai.root.visible=false;ai.down=4;msg='AI PLAYER TAGGED!';msgT=2.0}
+            break;
+          }
+        }
+        if(grabbed)break;
+      }
+    }
+    if(gameMode==='survival')orbs.forEach(o=>{
+      if(!o.visible)return;
+      const near=o.position.distanceTo(head)<.5||grips.some(g=>g.visible&&o.position.distanceTo(g.position.clone().add(rig.position))<.35);
+      if(near){o.visible=false;got++;msg='Orb '+got+' of 5';msgT=1.5}
+    });
+    if(gameMode==='survival'&&got>=5){msg='You escaped with all five orbs!';msgT=99;winT=6}
+    for(const m of mons){
+      if(gameMode==='survival'&&S.monsters&&!menuOpen&&Math.hypot(m.g.position.x-head.x,m.g.position.z-head.z)<.85&&head.y<2.5){
+        deathT=2.0;msg='THE MONSTER CAUGHT YOU';msgT=2.0;vel.set(0,0,0);break;
+      }
+      if(gameMode==='survival'&&S.monsters&&m.state==='huntAI'){
+        for(const ai of aiPlayers){
+          if(ai.root.visible&&Math.hypot(m.g.position.x-ai.root.position.x,m.g.position.z-ai.root.position.z)<.85){
+            ai.root.visible=false;ai.down=5;break;
+          }
+        }
+      }
+    }
+  }
+  if(deathT>0){
+    deathT-=dt;
+    drawHud('YOU WERE CAUGHT  •  RESPAWNING...');
+    if(deathT<=0){rig.position.copy(START);vel.set(0,0,0);hist.length=0;resetMonsters();msg='Back in the hunt';msgT=2}
+  }
+  if(winT){winT-=dt;if(winT<=0)enterLobby()}
+  if(msgT>0&&msgT<90)msgT-=dt;
+  const chased=mons.some(m=>m.state==='chase'||m.state==='huntAI');
+  if(deathT<=0)drawHud(msgT>0?msg:(gameMode==='monster'?'BE THE MONSTER  •  KILLS '+playerKills:(chased?'They see you! ':'')+'Orbs '+got+'/5'));
+  updatePlayerBody();networkUpdate(dt);
+  menuUpdate();lobbyUpdate();
+  renderer.render(scene,camera);
+});
+
+// ---- Character and lobby ----
+let mode='lobby';
+const P={name:'MONKEY',h:.33,s:.7,l:.38};
+try{const sv=JSON.parse(localStorage.getItem('gh_p')||'null');if(sv&&typeof sv.name==='string')Object.assign(P,sv)}catch(e){}
+function saveP(){try{localStorage.setItem('gh_p',JSON.stringify(P))}catch(e){}}
+const furMat=new T.MeshStandardMaterial({map:fur,bumpMap:fur,bumpScale:1.5,roughness:1});
+const skinMat=new T.MeshStandardMaterial({color:0x9a9a9e,map:fur,bumpMap:fur,bumpScale:.8,roughness:.9});
+const eyeW=new T.MeshStandardMaterial({color:0xffffff,roughness:.15}),blk=new T.MeshStandardMaterial({color:0x111111,roughness:.2});
+function applyColor(){furMat.color.setHSL(P.h,P.s,P.l)}
+function ball(r,sx,sy,sz,mat,x,y,z){const m=new T.Mesh(new T.SphereGeometry(r,20,16),mat);m.scale.set(sx,sy,sz);m.position.set(x,y,z);m.castShadow=true;return m}
+function makeHead(){
+  const g=new T.Group();
+  g.add(ball(.22,1.05,1.08,1.02,furMat,0,0,0),ball(.14,1.08,.92,.58,skinMat,0,-.035,-.15));
+  g.add(ball(.055,1,.5,.5,skinMat,0,-.12,-.205));
+  [-1,1].forEach(s=>g.add(ball(.06,.45,1,1,skinMat,s*.2,0,0),ball(.052,1,1,.7,eyeW,s*.07,.045,-.205),ball(.026,1,1,.6,blk,s*.07,.045,-.235),ball(.01,1,1,1,blk,s*.015,-.04,-.235)));
+  g.add(ball(.04,1.6,.12,.3,blk,0,-.085,-.215));
+  return g;
+}
+function makeHand(){
+  const g=new T.Group();
+  g.add(ball(.045,1,.55,1.2,furMat,0,0,-.03));
+  for(let i=0;i<4;i++){const f=new T.Mesh(new T.CylinderGeometry(.011,.009,.07,6),furMat);f.rotation.x=Math.PI/2;f.position.set(-.03+i*.02,0,-.1);g.add(f)}
+  const th=new T.Mesh(new T.CylinderGeometry(.012,.01,.05,6),skinMat);th.rotation.z=1.2;th.position.set(.05,0,-.04);g.add(th);
+  return g;
+}
+grips.forEach(g=>{while(g.children.length)g.remove(g.children[0]);g.add(makeHand())});
+
+// Visible first-person gorilla torso and animated upper arms.
+const playerBody=new T.Group();scene.add(playerBody);
+const bodyTorso=new T.Mesh(new T.CylinderGeometry(.24,.29,.58,14),furMat);
+bodyTorso.position.y=-.48;bodyTorso.castShadow=true;playerBody.add(bodyTorso);
+const bodyTop=new T.Mesh(new T.SphereGeometry(.24,14,10),furMat);bodyTop.position.y=-.19;playerBody.add(bodyTop);
+const bodyChest=new T.Mesh(new T.SphereGeometry(.22,16,12),skinMat);
+bodyChest.scale.set(1,.72,.55);bodyChest.position.set(0,-.38,-.13);playerBody.add(bodyChest);
+const bodyArms=[0,1].map(()=>{const a=new T.Mesh(new T.CylinderGeometry(.085,.06,1,12),furMat);a.castShadow=true;playerBody.add(a);return a});
+function updatePlayerBody(){
+  playerBody.visible=mode==='play'&&renderer.xr.isPresenting;
+  if(!playerBody.visible)return;
+  const headPos=camera.position.clone().add(rig.position);
+  const forward=new T.Vector3(0,0,-1).applyQuaternion(camera.getWorldQuaternion(new T.Quaternion()));
+  playerBody.position.copy(headPos).addScaledVector(forward,.08);
+  playerBody.position.y-=.53;
+  playerBody.rotation.y=Math.atan2(-forward.x,-forward.z);
+  const right=new T.Vector3(1,0,0).applyQuaternion(camera.getWorldQuaternion(new T.Quaternion()));
+  grips.forEach((g,i)=>{
+    const hand=g.position.clone().add(rig.position);
+    const shoulder=playerBody.position.clone().addScaledVector(right,i===0?-.22:.22);
+    shoulder.y+=.16;
+    const d=hand.clone().sub(shoulder),len=Math.max(.12,d.length());
+    bodyArms[i].position.copy(shoulder).addScaledVector(d,.5);
+    bodyArms[i].quaternion.setFromUnitVectors(new T.Vector3(0,1,0),d.normalize());
+    bodyArms[i].scale.set(1,len,1);
+  });
+}
+
+// AI players are independent NPC gorillas. They have no XR input source,
+// no menu state, and cannot trigger or interact with the local player's mods.
+const aiPlayers=[];
+const aiPalette=[0x63a7e8,0xe18b55,0xb58be8,0x68c99a];
+function makeAIPlayer(index){
+  const root=new T.Group();
+  const head=makeHead();
+  const torso=new T.Group();
+  torso.add(ball(.17,1,1.25,.7,furMat,0,0,0));
+  const hands=[makeHand(),makeHand()];
+  const arms=[0,1].map(()=>new T.Mesh(new T.CylinderGeometry(.075,.052,1,12),furMat));
+  const forearms=[0,1].map(()=>new T.Mesh(new T.CylinderGeometry(.055,.042,.42,12),skinMat));
+  const feet=[0,1].map(()=>ball(.09,1,.6,1.5,skinMat,0,.12,.08));
+  const tint=new T.Color(aiPalette[index%aiPalette.length]);
+  const aiMat=new T.MeshStandardMaterial({color:tint,roughness:1});
+  const body=new T.Mesh(new T.SphereGeometry(.19,16,12),aiMat);
+  body.position.y=.35;root.add(body,head,torso,...hands,...arms,...forearms,...feet);
+  arms[0].position.set(-.23,.82,0);arms[1].position.set(.23,.82,0);
+  forearms[0].position.set(-.32,.48,-.02);forearms[1].position.set(.32,.48,-.02);
+  feet[0].position.set(-.12,.08,.08);feet[1].position.set(.12,.08,.08);
+  const armourMat=new T.MeshStandardMaterial({color:aiPalette[index%aiPalette.length],metalness:.65,roughness:.28,emissive:aiPalette[index%aiPalette.length],emissiveIntensity:.12});
+  const armour=[
+    new T.Mesh(new T.SphereGeometry(.12,12,10),armourMat),
+    new T.Mesh(new T.SphereGeometry(.12,12,10),armourMat.clone()),
+    new T.Mesh(new T.BoxGeometry(.23,.15,.08),armourMat.clone())
+  ];
+  armour[0].position.set(-.27,1.02,.04);armour[1].position.set(.27,1.02,.04);armour[2].position.set(0,.92,.18);
+  armour.forEach(a=>{a.scale.z=.55;a.castShadow=true;root.add(a)});
+  head.position.y=1.35;torso.position.y=.95;
+  hands[0].position.set(-.38,.55,0);hands[1].position.set(.38,.55,0);
+  arms[0].position.set(-.2,.78,0);arms[1].position.set(.2,.78,0);
+  const labelCanvas=document.createElement('canvas');labelCanvas.width=256;labelCanvas.height=64;
+  const ctx=labelCanvas.getContext('2d');ctx.fillStyle='rgba(8,12,9,.75)';ctx.fillRect(0,0,256,64);
+  ctx.fillStyle='#fff';ctx.font='28px sans-serif';ctx.textAlign='center';ctx.textBaseline='middle';
+  ctx.fillText('AI PLAYER '+(index+1),128,32);
+  const label=new T.Sprite(new T.SpriteMaterial({map:new T.CanvasTexture(labelCanvas),transparent:true,depthTest:false}));
+  label.scale.set(1.0,.25,1);label.position.y=2.05;root.add(label);
+  scene.add(root);
+  const spawn=[[-14,0,-4],[14,0,-4],[-14,0,13],[14,0,14]][index%4];
+  root.position.set(...spawn);
+  return {root,target:randPoint(),timer:Math.random()*3,speed:1.5+Math.random()*.5,phase:Math.random()*6,spawn:new T.Vector3(...spawn),down:0,armour,armourLeft:armour.length};
+}
+for(let i=0;i<4;i++)aiPlayers.push(makeAIPlayer(i));
+function updateAIPlayers(dt,time){
+  for(const ai of aiPlayers){
+    if(ai.down>0){
+      ai.down-=dt;
+      if(ai.down<=0){ai.root.visible=true;ai.root.position.copy(ai.spawn);ai.target=randPoint()}
+      continue;
+    }
+    ai.timer-=dt;
+    const p=ai.root.position;
+    let threat=null,threatD=Infinity;
+    if(gameMode==='survival'){
+      for(const m of mons){
+        const d=Math.hypot(m.g.position.x-p.x,m.g.position.z-p.z);
+        if(d<threatD){threatD=d;threat=m.g.position}
+      }
+    }
+    if(threat && threatD<8){
+      const dx=p.x-threat.x,dz=p.z-threat.z,d=Math.hypot(dx,dz)||1;
+      ai.target.set(p.x+dx/d*8,0,p.z+dz/d*8);
+      ai.timer=.45;
+    }else if(ai.timer<=0||Math.hypot(ai.target.x-p.x,ai.target.z-p.z)<.8){
+      ai.target=randPoint();ai.timer=3+Math.random()*4;
+    }
+    const dx=ai.target.x-p.x,dz=ai.target.z-p.z,d=Math.hypot(dx,dz);
+    if(d>.05){
+      const step=Math.min(d,(threat&&threatD<8?ai.speed*1.65:ai.speed)*dt);
+      p.x+=dx/d*step;p.z+=dz/d*step;
+      ai.root.rotation.y=Math.atan2(dx,dz);
+    }
+    ai.root.position.y=Math.sin(time/260+ai.phase)*.025;
+    ai.root.children.forEach((obj,i)=>{if(obj.geometry&&obj.geometry.type==='CylinderGeometry'&&i>5)obj.rotation.z=Math.sin(time/260+ai.phase+i)*.12});
+  }
+}
+
+
+// lobby room: mirror shows your monkey (head and hands drive the body)
+const LOBBY=new T.Vector3(0,.5,44),MZ=38;
+addBox(0,-2,40,22,2,22,0x4a463e);
+[[0,29.5,22,1],[0,50.5,22,1],[-11.5,40,1,22],[11.5,40,1,22]].forEach(([x,z,w,d])=>addBox(x,0,z,w,6,d,0x3a3430));
+addBox(0,0,39.3,6,.6,.35,0x5a3d26);
+const wood=new T.MeshStandardMaterial({color:0x5a3d26,roughness:.7});
+[[0,2.45,3.4,.12],[0,.06,3.4,.12],[-1.64,1.25,.12,2.5],[1.64,1.25,.12,2.5]].forEach(([x,y,w,h])=>{const f=new T.Mesh(new T.BoxGeometry(w,h,.12),wood);f.position.set(x,y,MZ);scene.add(f)});
+const glass=new T.Mesh(new T.PlaneGeometry(3.2,2.4),new T.MeshBasicMaterial({color:0x88aacc,transparent:true,opacity:.1,side:T.DoubleSide}));glass.position.set(0,1.25,MZ);scene.add(glass);
+const ll=new T.PointLight(0xffe2b8,1.2,28);ll.position.set(0,4.5,42);scene.add(ll);
+const av=new T.Group();av.position.z=2*MZ;av.scale.z=-1;scene.add(av);
+const aHead=makeHead(),aTorso=new T.Group(),aHands=[makeHand(),makeHand()];
+const aArms=[0,1].map(()=>{const m=new T.Mesh(new T.CylinderGeometry(.05,.038,1,10),furMat);m.castShadow=true;return m});
+aTorso.add(ball(.17,1,1.25,.7,furMat,0,0,0),ball(.1,1,1.2,.4,skinMat,0,-.01,-.1));
+av.add(aHead,aTorso,...aHands,...aArms);
+const tc=document.createElement('canvas');tc.width=256;tc.height=64;
+const tx=tc.getContext('2d'),tt=new T.CanvasTexture(tc);
+const tag=new T.Sprite(new T.SpriteMaterial({map:tt,transparent:true,depthTest:false}));tag.scale.set(.5,.125,1);scene.add(tag);
+function drawTag(){tx.clearRect(0,0,256,64);tx.fillStyle='rgba(8,12,9,.7)';tx.fillRect(0,8,256,48);tx.fillStyle='#e8efe6';tx.font='32px Georgia,serif';tx.textAlign='center';tx.textBaseline='middle';tx.fillText(P.name||'MONKEY',128,33);tt.needsUpdate=true}
+const Y=new T.Vector3(0,1,0);
+function lobbyUpdate(){
+  hud.visible=mode==='play';
+  av.visible=tag.visible=mode==='lobby'&&renderer.xr.isPresenting;
+  if(!av.visible)return;
+  const H=camera.position.clone().add(rig.position),f=new T.Vector3(0,0,-1).applyQuaternion(camera.quaternion);
+  aHead.position.copy(H);aHead.quaternion.copy(camera.quaternion);
+  aTorso.position.set(H.x,H.y-.32,H.z);aTorso.rotation.y=Math.atan2(-f.x,-f.z);
+  tag.position.set(H.x,H.y+.4,2*MZ-H.z);
+  const right=new T.Vector3(1,0,0).applyAxisAngle(Y,aTorso.rotation.y);
+  grips.forEach((g,i)=>{
+    aHands[i].visible=aArms[i].visible=g.visible;if(!g.visible)return;
+    const hp=g.position.clone().add(rig.position);
+    aHands[i].position.copy(hp);aHands[i].quaternion.copy(g.quaternion);
+    const side=Math.sign(hp.clone().sub(aTorso.position).dot(right))||1;
+    const sh=aTorso.position.clone().addScaledVector(right,side*.2);sh.y+=.12;
+    const dir=hp.clone().sub(sh),len=dir.length();
+    aArms[i].position.copy(sh).addScaledVector(dir,.5);aArms[i].quaternion.setFromUnitVectors(Y,dir.normalize());aArms[i].scale.set(1,len,1);
+  });
+}
+const lc=document.createElement('canvas');lc.width=1024;lc.height=768;
+const lx=lc.getContext('2d'),lt=new T.CanvasTexture(lc);
+
+function makeModePortal(x,z,color,title,subtitle){
+  const group=new T.Group();group.position.set(x,0,z);
+  const ring=new T.Mesh(new T.TorusGeometry(1.05,.12,12,48),new T.MeshStandardMaterial({color,emissive:color,emissiveIntensity:.7,metalness:.2,roughness:.35}));
+  ring.position.y=1.35;group.add(ring);
+  const glow=new T.PointLight(color,1.8,5);glow.position.set(0,1.4,0);group.add(glow);
+  const pad=new T.Mesh(new T.CylinderGeometry(1.25,1.25,.12,32),new T.MeshStandardMaterial({color,emissive:color,emissiveIntensity:.18}));
+  pad.position.y=.05;group.add(pad);
+  const c=document.createElement('canvas');c.width=512;c.height=128;
+  const g=c.getContext('2d');g.fillStyle='rgba(5,10,8,.88)';g.fillRect(0,0,512,128);
+  g.fillStyle='#fff';g.textAlign='center';g.font='bold 38px sans-serif';g.fillText(title,256,50);
+  g.font='24px sans-serif';g.fillText(subtitle,256,92);
+  const label=new T.Mesh(new T.PlaneGeometry(2.4,.6),new T.MeshBasicMaterial({map:new T.CanvasTexture(c),transparent:true,side:T.DoubleSide}));
+  label.position.set(0,2.75,0);group.add(label);scene.add(group);
+  return {group,ring,mode:title==='BE THE MONSTER'?'monster':'survival'};
+}
+const modePortals=[
+  makeModePortal(-5.3,39,0x55c9ff,'SURVIVAL','Collect 5 orbs • Escape'),
+  makeModePortal(5.3,39,0xff4b62,'BE THE MONSTER','Hunt the AI players')
+];
+let selectedMap='Forest';
+const mapNames=['Forest','Ruins','Ice'];
+const mapThemes={
+  Forest:{bg:0x0d1210,fog:0x0d1210,ground:0x2c3a2a,wall:0x3a4238,accent:0x477a3e},
+  Ruins:{bg:0x171313,fog:0x171313,ground:0x40362e,wall:0x62584d,accent:0xb78b52},
+  Ice:{bg:0x0b1722,fog:0x0b1722,ground:0x294653,wall:0x6a8996,accent:0x69d8ed}
+};
+const mapDecor=new T.Group();scene.add(mapDecor);
+function buildMapDecor(){
+  while(mapDecor.children.length)mapDecor.remove(mapDecor.children[0]);
+  const theme=mapThemes[selectedMap];
+  for(let i=0;i<18;i++){
+    const x=(Math.random()-.5)*34,z=(Math.random()-.5)*34;
+    if(Math.hypot(x,z)<5)continue;
+    if(selectedMap==='Forest'){
+      const trunk=new T.Mesh(new T.CylinderGeometry(.12,.2,1.5,7),new T.MeshStandardMaterial({color:0x59402a,roughness:1}));
+      trunk.position.set(x,.75,z);mapDecor.add(trunk);
+      const crown=new T.Mesh(new T.ConeGeometry(.85,2.1,7),new T.MeshStandardMaterial({color:i%2?0x285b35:0x397444,roughness:1}));
+      crown.position.set(x,2.35,z);mapDecor.add(crown);
+    }else if(selectedMap==='Ruins'){
+      const pillar=new T.Mesh(new T.CylinderGeometry(.32,.4,2.6,8),new T.MeshStandardMaterial({color:0x80766a,map:rock,bumpMap:rock,bumpScale:.45,roughness:1}));
+      pillar.position.set(x,1.3,z);mapDecor.add(pillar);
+      const cap=new T.Mesh(new T.BoxGeometry(.95,.18,.95),pillar.material);cap.position.set(x,2.7,z);mapDecor.add(cap);
+    }else{
+      const crystal=new T.Mesh(new T.OctahedronGeometry(.8,0),new T.MeshStandardMaterial({color:0x83dff2,metalness:.2,roughness:.18,transparent:true,opacity:.82,emissive:0x1b8ba8,emissiveIntensity:.3}));
+      crystal.scale.set(.55,1.8,.55);crystal.position.set(x,1.3,z);mapDecor.add(crystal);
+    }
+  }
+  // Scatter small themed props to give each arena a more readable 3D silhouette.
+  for(let i=0;i<34;i++){
+    const x=(Math.random()-.5)*36,z=(Math.random()-.5)*36;
+    if(Math.hypot(x,z)<4)continue;
+    let prop;
+    if(selectedMap==='Forest'){
+      prop=new T.Mesh(new T.DodecahedronGeometry(.18+Math.random()*.16,0),new T.MeshStandardMaterial({color:i%2?0x526d36:0x6e7542,roughness:1}));
+      prop.position.set(x,.12,z);
+    }else if(selectedMap==='Ruins'){
+      prop=new T.Mesh(new T.BoxGeometry(.25+Math.random()*.3,.18,.25+Math.random()*.3),new T.MeshStandardMaterial({color:0x887968,map:rock,bumpMap:rock,bumpScale:.55,roughness:1}));
+      prop.position.set(x,.09,z);prop.rotation.y=Math.random()*Math.PI;
+    }else{
+      prop=new T.Mesh(new T.OctahedronGeometry(.12+Math.random()*.18,0),new T.MeshStandardMaterial({color:0x9deaff,metalness:.25,roughness:.2,emissive:0x176b89,emissiveIntensity:.2}));
+      prop.position.set(x,.14,z);
+    }
+    mapDecor.add(prop);
+  }
+  mapDecor.children.forEach(o=>{o.castShadow=true;o.receiveShadow=true});
+}
+function applyMapTheme(){
+  const th=mapThemes[selectedMap];scene.background.setHex(th.bg);scene.fog.color.setHex(th.fog);
+  solids[0].material.color.setHex(th.ground);
+  solids.slice(1).forEach((m,i)=>{if(i<4)m.material.color.setHex(th.wall)});
+  buildMapDecor();
+}
+applyMapTheme();
+
+const lpanel=new T.Mesh(new T.PlaneGeometry(2,1.5),new T.MeshBasicMaterial({map:lt}));
+lpanel.position.set(-3.2,1.6,42.5);lpanel.lookAt(0,1.6,44.5);scene.add(lpanel);
+const keyRows=['ABCDEFGHI','JKLMNOPQR','STUVWXYZ<','0123456789'];
+const PRE=[[.33,.7,.38],[0,.75,.45],[.6,.7,.5],[.08,.9,.5],[.78,.55,.45],[.92,.7,.65],[.07,.5,.25],[0,0,.15]];
+function kb(x,y,w,h,t,c){lx.fillStyle=c;lx.fillRect(x,y,w,h);lx.fillStyle='#e8efe6';lx.textAlign='center';lx.fillText(t,x+w/2,y+h/2+1)}
+function hsl(h,s,l){return 'hsl('+h*360+','+s*100+'%,'+l*100+'%)'}
+function drawLobby(){
+  lx.fillStyle='#0f1511';lx.fillRect(0,0,1024,768);lx.textBaseline='middle';
+  lx.font='40px Georgia,serif';lx.textAlign='left';lx.fillStyle='#9bd86a';lx.fillText('Lobby',24,36);
+  lx.font='30px Georgia,serif';kb(24,80,420,56,P.name||'Type a name','#1c2620');
+  lx.font='24px Georgia,serif';
+  keyRows.forEach((r,i)=>[...r].forEach((ch,j)=>kb(24+j*46,150+i*58,42,50,ch==='<'?'Del':ch,'#2c3a2a')));
+  lx.textAlign='left';lx.fillStyle='#e8efe6';lx.font='24px Georgia,serif';
+  lx.fillText('Hue',500,50);lx.fillText('Brightness',500,126);
+  for(let x=0;x<480;x+=4){lx.fillStyle=hsl(x/480,P.s,P.l);lx.fillRect(500+x,66,4,44);lx.fillStyle=hsl(P.h,P.s,.08+x/480*.77);lx.fillRect(500+x,142,4,44)}
+  lx.fillStyle='#fff';lx.fillRect(500+P.h*480-3,62,6,52);lx.fillRect(500+(P.l-.08)/.77*480-3,138,6,52);
+  lx.fillStyle=hsl(P.h,P.s,P.l);lx.fillRect(500,204,480,46);
+  PRE.forEach((p,i)=>{lx.fillStyle=hsl(p[0],p[1],p[2]);lx.fillRect(500+i*60,270,56,56)});
+  lx.fillStyle='#e8efe6';lx.font='22px Georgia,serif';lx.textAlign='left';
+  lx.fillText('MAP VOTE  •  choose your arena:',24,390);
+  const mapCols=['#315b39','#806b52','#4a91a8'];
+  mapNames.forEach((name,i)=>{
+    const x=24+i*322;lx.fillStyle=mapCols[i];lx.fillRect(x,420,300,92);
+    lx.strokeStyle=selectedMap===name?'#ffffff':'#526052';lx.lineWidth=selectedMap===name?7:2;lx.strokeRect(x+3,423,294,86);
+    lx.fillStyle='#fff';lx.font='bold 30px Georgia,serif';lx.textAlign='center';lx.fillText(name.toUpperCase(),x+150,455);
+    lx.font='18px Georgia,serif';lx.fillText(selectedMap===name?'VOTED':'TAP TO VOTE',x+150,486);
+  });
+  lx.textAlign='left';lx.font='22px Georgia,serif';
+  lx.fillText('Choose a glowing portal to select your gamemode.',24,570);
+  lx.fillText('In-game: controller menu button opens the right-hand mod menu. Fly mode uses the thumbsticks.',24,640);
+  lx.font='40px Georgia,serif';kb(500,640,480,88,'Play','#3d6b2a');
+  lt.needsUpdate=true;
+}
+function hit(c,mesh){const o=new T.Vector3(),q=new T.Quaternion();c.getWorldPosition(o);c.getWorldQuaternion(q);mray.set(o,new T.Vector3(0,0,-1).applyQuaternion(q));return mray.intersectObject(mesh)[0]}
+function lobbyClick(c){
+  if(mode!=='lobby')return;
+  const o=new T.Vector3(),q=new T.Quaternion();
+  c.getWorldPosition(o);c.getWorldQuaternion(q);
+  mray.set(o,new T.Vector3(0,0,-1).applyQuaternion(q));
+  const portalHits=mray.intersectObjects(modePortals.map(p=>p.ring),false);
+  if(portalHits.length){
+    const chosen=modePortals.find(p=>p.ring===portalHits[0].object);
+    if(chosen){startGame(chosen.mode);return}
+  }
+  const h=hit(c,lpanel);if(!h)return;
+  const cx=h.uv.x*1024,cy=(1-h.uv.y)*768;
+  if(cy>=420&&cy<=512&&cx>=24&&cx<990){
+    const idx=Math.floor((cx-24)/322);
+    if(idx>=0&&idx<3){selectedMap=mapNames[idx];applyMapTheme();drawLobby();return}
+  }
+  if(cx>=24&&cx<24+10*46&&cy>=150&&cy<150+4*58){
+    const row=Math.floor((cy-150)/58),col=Math.floor((cx-24)/46),ch=keyRows[row][col];
+    if(ch&&(cx-24)%46<42&&(cy-150)%58<50){if(ch==='<')P.name=P.name.slice(0,-1);else if(P.name.length<12)P.name+=ch}
+  }else if(cx>=500&&cx<980){
+    if(cy>=66&&cy<110)P.h=(cx-500)/480;
+    else if(cy>=142&&cy<186)P.l=.08+(cx-500)/480*.77;
+    else if(cy>=270&&cy<326){const p=PRE[Math.floor((cx-500)/60)];if(p){P.h=p[0];P.s=p[1];P.l=p[2]}}
+    else if(cy>=640){saveP();startGame();return}
+  }
+  applyColor();saveP();drawLobby();drawTag();
+}
+function enterLobby(){
+  S.fly=false;mode='lobby';got=0;orbs.forEach(o=>o.visible=true);resetMonsters();winT=0;msgT=0;msg='';
+  rig.position.copy(LOBBY);vel.set(0,0,0);hist.length=0;had[0]=had[1]=false;menuOpen=false;panel.visible=false;
+}
+function startGame(which='survival'){gameMode=which;applyMapTheme();mode='play';resetGame()}
+applyColor();drawLobby();drawTag();
+
+// ---- Mod menu ----
+const rows=[
+  {n:'Jump power',k:'jump',s:.25,min:.5,max:3,f:v=>v.toFixed(2)+'x'},
+  {n:'Max speed',k:'maxV',s:1,min:4,max:20,f:v=>v+' m/s'},
+  {n:'Gravity',k:'grav',s:1,min:2,max:20,f:v=>v.toFixed(1)},
+  {n:'Monster speed',k:'mspeed',s:.25,min:0,max:3,f:v=>v.toFixed(2)+'x'},
+  {n:'Monster sight',k:'sight',s:5,min:5,max:40,f:v=>v+' m'},
+  {n:'Monsters',k:'monsters',bool:true},
+  {n:'Fly mode',k:'fly',bool:true}
+];
+const mc=document.createElement('canvas');mc.width=512;mc.height=560;
+const mx=mc.getContext('2d'),mt=new T.CanvasTexture(mc);
+const panel=new T.Mesh(new T.PlaneGeometry(.8,.875),new T.MeshBasicMaterial({map:mt,transparent:true,depthTest:false}));
+panel.renderOrder=20;panel.visible=false;scene.add(panel);
+let menuOpen=false;
+const mray=new T.Raycaster();mray.far=6;
+function box(x,y,w,h,txt,col){mx.fillStyle=col;mx.fillRect(x,y,w,h);mx.fillStyle='#e8efe6';mx.textAlign='center';mx.fillText(txt,x+w/2,y+h/2+1)}
+function drawMenu(){
+  mx.clearRect(0,0,512,560);mx.fillStyle='rgba(10,15,12,.94)';mx.fillRect(0,0,512,560);
+  mx.textBaseline='middle';mx.font='36px Georgia,serif';mx.textAlign='left';mx.fillStyle='#9bd86a';mx.fillText('Mod menu',16,35);
+  mx.font='26px Georgia,serif';
+  rows.forEach((r,i)=>{
+    const y=70+i*64;mx.textAlign='left';mx.fillStyle='#e8efe6';mx.fillText(r.n,16,y+32);
+    if(r.bool)box(270,y+8,230,48,S[r.k]?'On':'Off',S[r.k]?'#3d6b2a':'#5a2a2a');
+    else{box(270,y+8,60,48,'-','#2c3a2a');box(335,y+8,100,48,r.f(S[r.k]),'#161d18');box(440,y+8,60,48,'+','#2c3a2a')}
+  });
+  box(16,480,150,56,'Reset','#2c3a2a');box(181,480,150,56,'Lobby','#2c3a2a');box(346,480,150,56,'Close','#2c3a2a');
+  mt.needsUpdate=true;
+}
+function toggleMenu(){
+  if(mode==='lobby')return;
+  menuOpen=!menuOpen;panel.visible=menuOpen;
+  if(menuOpen){
+    const hand=grips[1]||grips[0];
+    if(panel.parent)panel.parent.remove(panel);
+    hand.add(panel);
+    panel.position.set(0,.10,-.34);
+    panel.rotation.set(0,0,0);
+    drawMenu();
+  }else{
+    if(panel.parent)panel.parent.remove(panel);
+    scene.add(panel);
+  }
+}
+function menuClick(c){
+  if(!menuOpen)return;
+  const o=new T.Vector3(),q=new T.Quaternion();c.getWorldPosition(o);c.getWorldQuaternion(q);
+  mray.set(o,new T.Vector3(0,0,-1).applyQuaternion(q));
+  const h=mray.intersectObject(panel)[0];if(!h)return;
+  const cx=h.uv.x*512,cy=(1-h.uv.y)*560;
+  if(cy>=480){if(cx<173)Object.assign(S,DEF);else if(cx<338){toggleMenu();enterLobby()}else toggleMenu()}
+  else{
+    const r=rows[Math.floor((cy-70)/64)];
+    if(r){
+      if(r.bool){if(cx>270)S[r.k]=!S[r.k]}
+      else if((cx>270&&cx<335)||cx>435){
+        const d=cx>435?1:-1;
+        S[r.k]=Math.round(Math.min(r.max,Math.max(r.min,S[r.k]+d*r.s))*100)/100;
+      }
+    }
+  }
+  drawMenu();
+}
+const lasers=[0,1].map(i=>{
+  const c=renderer.xr.getController(i);rig.add(c);
+  c.addEventListener('selectstart',()=>{menuClick(c);lobbyClick(c)});
+  const l=new T.Line(new T.BufferGeometry().setFromPoints([new T.Vector3(),new T.Vector3(0,0,-1.5)]),new T.LineBasicMaterial({color:0x9bd86a}));
+  l.visible=false;c.add(l);return l;
+});
+const prevB={};
+function menuUpdate(){
+  const s=renderer.xr.getSession();
+  if(!s)return;
+  for(const src of s.inputSources){
+    const gp=src.gamepad;if(!gp)continue;
+    const down=!!(gp.buttons[4]&&gp.buttons[4].pressed)||!!(gp.buttons[5]&&gp.buttons[5].pressed);
+    if(down&&!prevB[src.handedness])toggleMenu();
+    prevB[src.handedness]=down;
+  }
+  lasers.forEach(l=>l.visible=menuOpen||mode==='lobby');
+  if(menuOpen&&panel.parent!==grips[1]&&grips[1]){
+    if(panel.parent)panel.parent.remove(panel);
+    grips[1].add(panel);panel.position.set(0,.10,-.34);panel.rotation.set(0,0,0);
+  }
+}
+
+// ---- Enter VR ----
+const ui=document.getElementById('ui'),go=document.getElementById('go'),note=document.getElementById('note');
+if(!navigator.xr){go.disabled=true;note.textContent='WebXR is not available in this browser. Open this link in the Meta Quest Browser.'}
+else navigator.xr.isSessionSupported('immersive-vr').then(ok=>{if(!ok){go.disabled=true;note.textContent='No VR headset detected. Open this link directly in the Meta Quest Browser.'}else note.textContent='Preview is running behind this menu.'});
+go.onclick=async()=>{
+  try{
+    const s=await navigator.xr.requestSession('immersive-vr',{optionalFeatures:['local-floor','bounded-floor']});
+    renderer.xr.setReferenceSpaceType('local-floor');
+    await renderer.xr.setSession(s);
+    enterLobby();ui.hidden=true;
+    s.addEventListener('end',()=>{ui.hidden=false;rig.position.set(0,0,0)});
+  }catch(e){note.textContent='Could not start VR: '+e.message}
+};
+</script>
+</body>
+</html>
